@@ -5,8 +5,8 @@ core algorithmic blocks: collective dynamics and nonlinear MPC.
 """
 
 from .config import DynamicsConfig, MPCConfig, SimulationConfig
-from .dynamics import SelfOrganizationRule, step_herd
-from .mpc import MPCController, RobotState
+from .dynamics import SelfOrganizationRule, collective_velocity, step_herd
+from .mpc import MPCController, RobotState, effective_omega_limit, step_robot_state
 
 __all__ = [
     "DynamicsConfig",
@@ -15,5 +15,8 @@ __all__ = [
     "RobotState",
     "SelfOrganizationRule",
     "SimulationConfig",
+    "collective_velocity",
+    "effective_omega_limit",
     "step_herd",
+    "step_robot_state",
 ]

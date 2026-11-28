@@ -16,7 +16,7 @@ This module is intentionally separate from the older video/YOLO scripts. It incl
 
 ## Video Flock-Only Mode
 
-To process a real video with `models/dogRobot_v2_best.pt` and simulate the dog/robot using only the detected flock:
+To process a real video with `models/dogRobot_v2_4_2_best.pt` and simulate the dog/robot using only the detected flock:
 
 ```powershell
 python -m src.mpc_herding.video_flock_only --video path/to/video.mp4 --draw-detected-dog
@@ -37,13 +37,13 @@ The video overlay is in English. It draws the flock ellipse, flock center, targe
 ### Recommended Command
 
 ```powershell
-python -m src.mpc_herding.video_flock_only --video path/to/video.mp4 --model models/dogRobot_v2_best.pt --draw-detected-dog --guidance-mode adaptive-sweep --horizon 3 --synthetic-animals 80 --image-size 640 --driving-offset 70 --sweep-amplitude 100 --lateral-drift-gain 1.2 --robot-max-speed 180 --guidance-smoothing 0.9 --guidance-max-step 35
+python -m src.mpc_herding.video_flock_only --video path/to/video.mp4 --model models/dogRobot_v2_4_2_best.pt --draw-detected-dog --guidance-mode adaptive-sweep --horizon 3 --synthetic-animals 80 --image-size 640 --driving-offset 70 --sweep-amplitude 100 --lateral-drift-gain 1.2 --robot-max-speed 180 --guidance-smoothing 0.9 --guidance-max-step 35
 ```
 
 Use `--target x,y` if the default target location is not appropriate for the video:
 
 ```powershell
-python -m src.mpc_herding.video_flock_only --video path/to/video.mp4 --model models/dogRobot_v2_best.pt --target 1850,350 --guidance-mode adaptive-sweep
+python -m src.mpc_herding.video_flock_only --video path/to/video.mp4 --model models/dogRobot_v2_4_2_best.pt --target 1850,350 --guidance-mode adaptive-sweep
 ```
 
 You can also use the explicit form `--target-x 1850 --target-y 350`.
@@ -74,7 +74,7 @@ python -m src.mpc_herding.video_flock_only --video path/to/video.mp4 --guidance-
 Use this to check that the pipeline works before processing the full video:
 
 ```powershell
-python -m src.mpc_herding.video_flock_only --video path/to/video.mp4 --model models/dogRobot_v2_best.pt --max-frames 20 --horizon 1 --synthetic-animals 25 --image-size 416 --progress-interval 1 --debug-timing
+python -m src.mpc_herding.video_flock_only --video path/to/video.mp4 --model models/dogRobot_v2_4_2_best.pt --max-frames 20 --horizon 1 --synthetic-animals 25 --image-size 416 --progress-interval 1 --debug-timing
 ```
 
 Outputs:
