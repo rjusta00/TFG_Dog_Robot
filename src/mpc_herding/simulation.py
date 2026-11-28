@@ -11,13 +11,20 @@ from .dynamics import SelfOrganizationRule, step_herd
 from .mpc import MPCController, RobotState
 
 
+NORMALIZATION_EPSILON = 1e-6
+
+
 def initialize_herd(config: SimulationConfig) -> tuple[np.ndarray, np.ndarray, np.ndarray, RobotState]:
     rng = np.random.default_rng(config.random_seed)
     half = config.initial_region_size / 2.0
     positions = rng.uniform(-half, half, size=(config.herd_size, 2))
     velocities = np.zeros_like(positions)
     target = np.array([config.target_distance / np.sqrt(2.0), config.target_distance / np.sqrt(2.0)])
-    robot_state = RobotState(x=-12.0, y=-12.0, theta=np.pi / 4.0)
+    robot_state = RobotState(
+        x=config.initial_robot_x,
+        y=config.initial_robot_y,
+        theta=config.initial_robot_heading,
+    )
     return positions, velocities, target, robot_state
 
 
@@ -31,10 +38,72 @@ def collective_dispersion(positions: np.ndarray) -> float:
     return float(np.mean(np.linalg.norm(positions - centroid[None, :], axis=1)))
 
 
-def rear_driving_point(positions: np.ndarray, target: np.ndarray, offset: float = 8.0) -> np.ndarray:
+def rear_driving_point(positions: np.ndarray, target: np.ndarray, offset: float) -> np.ndarray:
     centroid = positions.mean(axis=0)
     direction = centroid - target
-    return centroid + offset * direction / max(np.linalg.norm(direction), 1e-6)
+    return centroid + offset * direction / max(np.linalg.norm(direction), NORMALIZATION_EPSILON)
+
+
+def simulation_row(
+    step: int,
+    robot_state: RobotState,
+    control: np.ndarray,
+    centroid: np.ndarray,
+    target: np.ndarray,
+    driving_point: np.ndarray,
+    coverage: float,
+    dispersion: float,
+    optimizer_success: bool,
+    optimizer_cost: float,
+) -> dict[str, float | int]:
+    return {
+        "step": step,
+        "robot_x": robot_state.x,
+        "robot_y": robot_state.y,
+        "robot_theta": robot_state.theta,
+        "control_v": control[0],
+        "control_omega": control[1],
+        "centroid_x": centroid[0],
+        "centroid_y": centroid[1],
+        "target_x": target[0],
+        "target_y": target[1],
+        "driving_point_x": driving_point[0],
+        "driving_point_y": driving_point[1],
+        "coverage_rate": coverage,
+        "collective_dispersion": dispersion,
+        "optimizer_success": int(optimizer_success),
+        "optimizer_cost": optimizer_cost,
+    }
+
+
+def write_simulation_csv(rows: list[dict[str, float | int]], output_csv: Path) -> None:
+    output_csv.parent.mkdir(parents=True, exist_ok=True)
+    if not rows:
+        return
+
+    with output_csv.open("w", newline="", encoding="utf-8") as csv_file:
+        writer = csv.DictWriter(csv_file, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def simulation_metrics(
+    positions: np.ndarray,
+    target: np.ndarray,
+    target_radius: float,
+    steps: int,
+    robot_distance: float,
+    herd_distance: np.ndarray,
+) -> dict[str, float]:
+    coverage = coverage_rate(positions, target, target_radius)
+    return {
+        "success": float(coverage >= 1.0),
+        "coverage_rate": coverage,
+        "completion_steps": float(steps),
+        "robot_travel_distance": robot_distance,
+        "herd_average_travel_distance": float(np.mean(herd_distance)),
+        "collective_dispersion": collective_dispersion(positions),
+    }
 
 
 def run_simulation(
@@ -45,7 +114,7 @@ def run_simulation(
     obstacles: np.ndarray,
     output_csv: Path | None = None,
 ) -> dict[str, float]:
-    rng = np.random.default_rng(simulation_config.random_seed + 1)
+    rng = np.random.default_rng(simulation_config.random_seed + simulation_config.dynamics_seed_offset)
     positions, velocities, target, robot_state = initialize_herd(simulation_config)
     controller = MPCController(mpc_config, dynamics_config, rule)
     robot_distance = 0.0
@@ -54,7 +123,7 @@ def run_simulation(
 
     for step in range(simulation_config.max_steps):
         centroid = positions.mean(axis=0)
-        driving_point = rear_driving_point(positions, target)
+        driving_point = rear_driving_point(positions, target, simulation_config.driving_point_offset)
         control, optimizer_success, optimizer_cost = controller.solve(
             robot_state, positions, velocities, target, obstacles, driving_point
         )
@@ -78,44 +147,34 @@ def run_simulation(
 
         current_coverage = coverage_rate(positions, target, simulation_config.target_radius)
         rows.append(
-            {
-                "step": step,
-                "robot_x": robot_state.x,
-                "robot_y": robot_state.y,
-                "robot_theta": robot_state.theta,
-                "control_v": control[0],
-                "control_omega": control[1],
-                "centroid_x": centroid[0],
-                "centroid_y": centroid[1],
-                "target_x": target[0],
-                "target_y": target[1],
-                "driving_point_x": driving_point[0],
-                "driving_point_y": driving_point[1],
-                "coverage_rate": current_coverage,
-                "collective_dispersion": collective_dispersion(positions),
-                "optimizer_success": int(optimizer_success),
-                "optimizer_cost": optimizer_cost,
-            }
+            simulation_row(
+                step=step,
+                robot_state=robot_state,
+                control=control,
+                centroid=positions.mean(axis=0),
+                target=target,
+                driving_point=driving_point,
+                coverage=current_coverage,
+                dispersion=collective_dispersion(positions),
+                optimizer_success=optimizer_success,
+                optimizer_cost=optimizer_cost,
+            )
         )
 
         if current_coverage >= 1.0:
             break
 
     if output_csv is not None:
-        output_csv.parent.mkdir(parents=True, exist_ok=True)
-        with output_csv.open("w", newline="", encoding="utf-8") as csv_file:
-            writer = csv.DictWriter(csv_file, fieldnames=list(rows[0].keys()))
-            writer.writeheader()
-            writer.writerows(rows)
+        write_simulation_csv(rows, output_csv)
 
-    return {
-        "success": float(coverage_rate(positions, target, simulation_config.target_radius) >= 1.0),
-        "coverage_rate": coverage_rate(positions, target, simulation_config.target_radius),
-        "completion_steps": float(len(rows)),
-        "robot_travel_distance": robot_distance,
-        "herd_average_travel_distance": float(np.mean(herd_distance)),
-        "collective_dispersion": collective_dispersion(positions),
-    }
+    return simulation_metrics(
+        positions=positions,
+        target=target,
+        target_radius=simulation_config.target_radius,
+        steps=len(rows),
+        robot_distance=robot_distance,
+        herd_distance=herd_distance,
+    )
 
 
 def parse_obstacles(values: list[str]) -> np.ndarray:
