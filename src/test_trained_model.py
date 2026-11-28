@@ -8,7 +8,7 @@ from track_flock_motion import calculate_flock_ellipse, draw_flock_ellipse
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_MODEL_PATH = PROJECT_ROOT / "models" / "dogRobot_v1_best.pt"
+DEFAULT_MODEL_PATH = PROJECT_ROOT / "models" / "dogRobot_v2_4_2_best.pt"
 RUNS_DIRECTORY = PROJECT_ROOT / "runs" / "predict"
 
 
