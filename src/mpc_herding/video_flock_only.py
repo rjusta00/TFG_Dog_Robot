@@ -23,13 +23,27 @@ except ImportError:  # pragma: no cover
 from .config import DynamicsConfig, MPCConfig
 from .dynamics import SelfOrganizationRule
 from .mpc import MPCController, RobotState
+from .video_geometry import (
+    build_ellipse_particles,
+    extract_candidates,
+    geometric_driving_point,
+    initial_robot_state,
+    select_tracked_candidate,
+    smooth_point,
+    target_from_args,
+)
 from ..gpu_telemetry import GPU_TELEMETRY_COLUMNS, GpuTelemetryMonitor, gpu_index
 from ..evaluation_metrics import build_spatial_metrics, select_closest_dog
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_MODEL_PATH = PROJECT_ROOT / "models" / "dogRobot_v2_best.pt"
+DEFAULT_MODEL_PATH = PROJECT_ROOT / "models" / "dogRobot_v2_4_2_best.pt"
 OUTPUT_ROOT = PROJECT_ROOT / "runs" / "mpc_herding"
+FLOCK_CLASS_ID = 0
+DOG_CLASS_ID = 1
+DEFAULT_VIDEO_FPS = 30.0
+MIN_CONTROL_INTERVAL_FRAMES = 1
+EMPTY_OBSTACLES = np.empty((0, 2), dtype=float)
 PERFORMANCE_COLUMNS = (
     "inference_seconds",
     "control_seconds",
@@ -56,49 +70,68 @@ def resolve_project_path(path: Path) -> Path:
     return (PROJECT_ROOT / path).resolve()
 
 
-def box_center(box: tuple[float, float, float, float]) -> np.ndarray:
-    x1, y1, x2, y2 = box
-    return np.array([(x1 + x2) * 0.5, (y1 + y2) * 0.5], dtype=float)
+def validate_video_args(args: argparse.Namespace) -> None:
+    positive_integers = {
+        "--image-size": args.image_size,
+        "--progress-interval": args.progress_interval,
+        "--synthetic-animals": args.synthetic_animals,
+        "--horizon": args.horizon,
+        "--max-iterations": args.max_iterations,
+    }
+    if args.control_interval_frames is not None:
+        positive_integers["--control-interval-frames"] = args.control_interval_frames
+    if args.max_frames is not None:
+        positive_integers["--max-frames"] = args.max_frames
+    for name, value in positive_integers.items():
+        if value <= 0:
+            raise ValueError(f"{name} must be a positive integer.")
 
+    non_negative_integers = {
+        "--detected-dog-trajectory-frames": args.detected_dog_trajectory_frames,
+        "--trail-length": args.trail_length,
+    }
+    for name, value in non_negative_integers.items():
+        if value < 0:
+            raise ValueError(f"{name} must be a non-negative integer.")
 
-def extract_candidates(result, class_id: int) -> list[dict]:
-    if result.boxes is None or len(result.boxes) == 0:
-        return []
+    positive_values = {
+        "--control-period": args.control_period,
+        "--confidence": args.confidence,
+        "--iou": args.iou,
+        "--target-radius": args.target_radius,
+        "--driving-offset": args.driving_offset,
+        "--sweep-period": args.sweep_period,
+        "--robot-max-speed": args.robot_max_speed,
+        "--robot-max-omega": args.robot_max_omega,
+        "--robot-max-acceleration": args.robot_max_acceleration,
+        "--robot-max-angular-acceleration": args.robot_max_angular_acceleration,
+        "--wheelbase": args.wheelbase,
+        "--max-steering-angle-deg": args.max_steering_angle_deg,
+        "--animal-sensing-radius": args.animal_sensing_radius,
+        "--robot-sensing-radius": args.robot_sensing_radius,
+        "--animal-max-speed": args.animal_max_speed,
+    }
+    if args.dt is not None:
+        positive_values["--dt"] = args.dt
+    for name, value in positive_values.items():
+        if not math.isfinite(value) or value <= 0.0:
+            raise ValueError(f"{name} must be a finite positive value.")
 
-    boxes = result.boxes.xyxy.cpu().numpy()
-    class_ids = result.boxes.cls.cpu().numpy().astype(int)
-    confidences = result.boxes.conf.cpu().numpy()
-    track_ids = None
-    if result.boxes.id is not None:
-        track_ids = result.boxes.id.cpu().numpy().astype(int)
+    non_negative_values = {
+        "--sweep-amplitude": args.sweep_amplitude,
+        "--lateral-drift-gain": args.lateral_drift_gain,
+        "--guidance-max-step": args.guidance_max_step,
+        "--stall-distance": args.stall_distance,
+        "--stall-speed": args.stall_speed,
+        "--stall-angular-speed": args.stall_angular_speed,
+        "--initial-robot-offset-scale": args.initial_robot_offset_scale,
+    }
+    for name, value in non_negative_values.items():
+        if not math.isfinite(value) or value < 0.0:
+            raise ValueError(f"{name} must be a finite non-negative value.")
 
-    candidates: list[dict] = []
-    for index, raw_box in enumerate(boxes):
-        if int(class_ids[index]) != class_id:
-            continue
-        x1, y1, x2, y2 = raw_box.tolist()
-        width = max(1.0, x2 - x1)
-        height = max(1.0, y2 - y1)
-        candidates.append(
-            {
-                "box": (float(x1), float(y1), float(x2), float(y2)),
-                "center": box_center((x1, y1, x2, y2)),
-                "confidence": float(confidences[index]),
-                "track_id": None if track_ids is None else int(track_ids[index]),
-                "area": width * height,
-            }
-        )
-    return candidates
-
-
-def select_tracked_candidate(candidates: list[dict], active_track_id: int | None) -> dict | None:
-    if not candidates:
-        return None
-    if active_track_id is not None:
-        for candidate in candidates:
-            if candidate["track_id"] == active_track_id:
-                return candidate
-    return max(candidates, key=lambda candidate: candidate["area"])
+    if not math.isfinite(args.guidance_smoothing) or not 0.0 <= args.guidance_smoothing <= 0.99:
+        raise ValueError("--guidance-smoothing must be finite and between 0.0 and 0.99.")
 
 
 def collect_future_dog_paths(video_path: Path, model_path: Path, args: argparse.Namespace) -> dict[int, dict[int, list[tuple[int, int]]]]:
@@ -114,8 +147,10 @@ def collect_future_dog_paths(video_path: Path, model_path: Path, args: argparse.
         success, frame = capture.read()
         if not success or (args.max_frames is not None and frame_index >= args.max_frames):
             break
-        result = tracker.track(source=frame, persist=True, tracker="botsort.yaml", classes=[1], conf=args.confidence, iou=args.iou, imgsz=args.image_size, device=args.device, verbose=False)[0]
-        detections[frame_index] = [dog for dog in extract_candidates(result, class_id=1) if dog["track_id"] is not None]
+        result = tracker.track(source=frame, persist=True, tracker="botsort.yaml", classes=[DOG_CLASS_ID], conf=args.confidence, iou=args.iou, imgsz=args.image_size, device=args.device, verbose=False)[0]
+        detections[frame_index] = [
+            dog for dog in extract_candidates(result, class_id=DOG_CLASS_ID) if dog["track_id"] is not None
+        ]
         frame_index += 1
     capture.release()
 
@@ -139,85 +174,6 @@ def draw_future_dog_paths(frame: np.ndarray, paths: dict[int, list[tuple[int, in
         cv2.polylines(frame, [np.asarray(points, dtype=np.int32).reshape((-1, 1, 2))], False, (0, 255, 255), 2, cv2.LINE_AA)
         cv2.circle(frame, points[0], 5, (0, 255, 255), -1)
         draw_label(frame, f"Dog {track_id}: next frames", (points[0][0] + 8, points[0][1] - 8), (0, 255, 255))
-
-
-def build_ellipse_particles(
-    box: tuple[float, float, float, float],
-    count: int,
-    previous_center: np.ndarray | None,
-    previous_axes: np.ndarray | None,
-    dt: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    center = box_center(box)
-    x1, y1, x2, y2 = box
-    axes = np.array([max(1.0, (x2 - x1) * 0.5), max(1.0, (y2 - y1) * 0.5)], dtype=float)
-
-    # Deterministic low-discrepancy-like sampling inside the observed flock ellipse.
-    indices = np.arange(count, dtype=float)
-    angles = indices * math.pi * (3.0 - math.sqrt(5.0))
-    radii = np.sqrt((indices + 0.5) / count)
-    local = np.column_stack((np.cos(angles), np.sin(angles))) * radii[:, None]
-    positions = center[None, :] + local * axes[None, :]
-
-    if previous_center is None:
-        center_velocity = np.zeros(2, dtype=float)
-        axis_velocity = np.zeros(2, dtype=float)
-    else:
-        center_velocity = (center - previous_center) / max(dt, 1e-6)
-        axis_velocity = (axes - previous_axes) / max(dt, 1e-6) if previous_axes is not None else np.zeros(2, dtype=float)
-
-    expansion_velocity = local * axis_velocity[None, :]
-    velocities = center_velocity[None, :] + expansion_velocity
-    return positions, velocities, center, axes
-
-
-def target_from_args(args: argparse.Namespace, width: int, height: int) -> np.ndarray:
-    if args.target is not None:
-        x_text, y_text = args.target.split(",", maxsplit=1)
-        return np.array([float(x_text), float(y_text)], dtype=float)
-
-    if args.target_x is not None and args.target_y is not None:
-        return np.array([float(args.target_x), float(args.target_y)], dtype=float)
-
-    if args.target_x is not None or args.target_y is not None:
-        raise ValueError("Use both --target-x and --target-y, or use --target x,y.")
-
-    margin = float(args.target_margin)
-    return np.array([width - margin, margin], dtype=float)
-
-
-def initial_robot_state(
-    first_flock_box: tuple[float, float, float, float],
-    target: np.ndarray,
-    width: int,
-    height: int,
-    offset_scale: float,
-    robot_start: str | None = None,
-) -> RobotState:
-    center = box_center(first_flock_box)
-    if robot_start is not None:
-        x_text, y_text = robot_start.split(",", maxsplit=1)
-        position = np.array([float(x_text), float(y_text)], dtype=float)
-        if not (0 <= position[0] < width and 0 <= position[1] < height):
-            raise ValueError(
-                f"--robot-start must be inside the video frame (0 <= x < {width}, 0 <= y < {height})."
-            )
-        heading = math.atan2(center[1] - position[1], center[0] - position[0])
-        return RobotState(float(position[0]), float(position[1]), heading)
-
-    rear = center - target
-    rear_norm = np.linalg.norm(rear)
-    if rear_norm < 1e-6:
-        rear = np.array([0.0, 1.0], dtype=float)
-    else:
-        rear = rear / rear_norm
-    x1, y1, x2, y2 = first_flock_box
-    offset = max(x2 - x1, y2 - y1) * offset_scale
-    position = center + rear * offset
-    position[0] = float(np.clip(position[0], 0, width - 1))
-    position[1] = float(np.clip(position[1], 0, height - 1))
-    heading = math.atan2(center[1] - position[1], center[0] - position[0])
-    return RobotState(float(position[0]), float(position[1]), heading)
 
 
 def draw_label(frame: np.ndarray, text: str, origin: tuple[int, int], color: tuple[int, int, int]) -> None:
@@ -313,65 +269,6 @@ def save_performance_plot(
     return True
 
 
-def smooth_point(
-    previous: np.ndarray | None,
-    current: np.ndarray,
-    smoothing: float,
-    max_step: float,
-) -> np.ndarray:
-    if previous is None:
-        return current.copy()
-
-    smoothing = float(np.clip(smoothing, 0.0, 0.99))
-    filtered = smoothing * previous + (1.0 - smoothing) * current
-    delta = filtered - previous
-    distance = float(np.linalg.norm(delta))
-    if max_step > 0.0 and distance > max_step:
-        filtered = previous + delta / distance * max_step
-    return filtered
-
-
-def geometric_driving_point(
-    center: np.ndarray,
-    axes: np.ndarray,
-    target: np.ndarray,
-    frame_index: int,
-    mode: str,
-    driving_offset: float,
-    sweep_amplitude: float,
-    sweep_period: float,
-    center_velocity: np.ndarray | None = None,
-    lateral_drift_gain: float = 1.0,
-) -> tuple[np.ndarray, np.ndarray]:
-    target_direction = target - center
-    target_distance = float(np.linalg.norm(target_direction))
-    if target_distance < 1e-6:
-        rear_direction = np.array([0.0, 1.0], dtype=float)
-    else:
-        rear_direction = -target_direction / target_distance
-
-    denominator = math.sqrt(
-        (rear_direction[0] / max(1.0, axes[0])) ** 2
-        + (rear_direction[1] / max(1.0, axes[1])) ** 2
-    )
-    edge_distance = 0.0 if denominator < 1e-6 else 1.0 / denominator
-    driving_point = center + rear_direction * (edge_distance + driving_offset)
-
-    lateral_direction = np.array([-rear_direction[1], rear_direction[0]], dtype=float)
-
-    if mode == "sweep":
-        period = max(1.0, sweep_period)
-        phase = 2.0 * math.pi * frame_index / period
-        driving_point = driving_point + lateral_direction * sweep_amplitude * math.sin(phase)
-
-    if mode == "adaptive-sweep" and center_velocity is not None:
-        lateral_velocity = float(np.dot(center_velocity, lateral_direction))
-        lateral_offset = float(np.clip(lateral_drift_gain * lateral_velocity, -sweep_amplitude, sweep_amplitude))
-        driving_point = driving_point + lateral_direction * lateral_offset
-
-    return driving_point, rear_direction
-
-
 def simulate_video_flock_only(
     video_path: Path,
     model_path: Path,
@@ -379,6 +276,7 @@ def simulate_video_flock_only(
     output_csv_path: Path,
     args: argparse.Namespace,
 ) -> None:
+    validate_video_args(args)
     if cv2 is None:
         raise RuntimeError(
             "OpenCV is missing. Install it with: pip install opencv-python"
@@ -404,14 +302,12 @@ def simulate_video_flock_only(
     height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
     total_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
     if fps <= 0:
-        fps = 30.0
+        fps = DEFAULT_VIDEO_FPS
     dt = args.dt if args.dt is not None else 1.0 / fps
     if args.control_interval_frames is not None:
-        if args.control_interval_frames < 1:
-            raise ValueError("--control-interval-frames must be at least 1.")
         control_interval_frames = args.control_interval_frames
     else:
-        control_interval_frames = max(1, int(round(args.control_period * fps)))
+        control_interval_frames = max(MIN_CONTROL_INTERVAL_FRAMES, int(round(args.control_period * fps)))
     control_dt = control_interval_frames / fps
 
     output_video_path.parent.mkdir(parents=True, exist_ok=True)
@@ -455,13 +351,11 @@ def simulate_video_flock_only(
         robot_sensing_radius=args.robot_sensing_radius,
         animal_max_speed=args.animal_max_speed,
         w_aggregation=args.w_aggregation,
-        w_obstacle=0.0,
         w_robot=args.w_robot,
     )
     mpc_config = MPCConfig(
         horizon=args.horizon,
         dt=control_dt,
-        min_speed=0.0,
         max_speed=args.robot_max_speed,
         max_omega=args.robot_max_omega,
         max_acceleration=args.robot_max_acceleration,
@@ -471,7 +365,6 @@ def simulate_video_flock_only(
         w_driving_point=args.w_driving_point,
         w_centroid_target=args.w_centroid_target,
         w_energy=args.w_energy,
-        w_obstacle=0.0,
         max_iterations=args.max_iterations,
     )
     controller = MPCController(mpc_config, dynamics_config, SelfOrganizationRule(args.rule))
@@ -519,7 +412,7 @@ def simulate_video_flock_only(
             herd_positions=positions,
             herd_velocities=velocities,
             target=target,
-            obstacles=np.empty((0, 2), dtype=float),
+            obstacles=EMPTY_OBSTACLES,
             driving_point=driving_point,
         )
         stalled = (
@@ -531,6 +424,68 @@ def simulate_video_flock_only(
             control = controller.fallback_control(robot, driving_point)
 
         return control, optimizer_success, optimizer_cost, stalled
+
+    def advance_control(
+        robot: RobotState,
+        positions: np.ndarray,
+        velocities: np.ndarray,
+        status_prefix: str,
+        clamp_to_frame: bool,
+    ) -> tuple[RobotState, str, np.ndarray, float]:
+        nonlocal current_control, last_control_recovery, last_optimizer_cost
+        nonlocal last_optimizer_success, next_control_frame, smoothed_driving_point
+        nonlocal control_recovery, optimizer_cost, optimizer_success
+
+        control_start_time = time.perf_counter()
+        if args.debug_timing:
+            print(f"  frame {frame_index}: starting guidance+MPC", flush=True)
+
+        raw_driving_point, _ = geometric_driving_point(
+            center=previous_center,
+            axes=previous_axes,
+            target=target,
+            frame_index=frame_index,
+            mode=args.guidance_mode,
+            driving_offset=args.driving_offset,
+            sweep_amplitude=args.sweep_amplitude,
+            sweep_period=args.sweep_period,
+            center_velocity=np.mean(velocities, axis=0) * dt,
+            lateral_drift_gain=args.lateral_drift_gain,
+        )
+        smoothed_driving_point = smooth_point(
+            previous=smoothed_driving_point,
+            current=raw_driving_point,
+            smoothing=args.guidance_smoothing,
+            max_step=args.guidance_max_step,
+        )
+        optimizer_success = last_optimizer_success
+        optimizer_cost = last_optimizer_cost
+        control_recovery = last_control_recovery
+        control_seconds = 0.0
+        if frame_index >= next_control_frame:
+            current_control, optimizer_success, optimizer_cost, control_recovery = solve_control(
+                robot, positions, velocities, smoothed_driving_point
+            )
+            last_optimizer_success = optimizer_success
+            last_optimizer_cost = optimizer_cost
+            last_control_recovery = control_recovery
+            next_control_frame = frame_index + control_interval_frames
+            control_seconds = time.perf_counter() - control_start_time
+
+        robot = RobotState.from_array(controller.step_robot_state(robot.as_array(), current_control, dt=dt))
+        if clamp_to_frame:
+            robot = RobotState(
+                x=float(np.clip(robot.x, 0, width - 1)),
+                y=float(np.clip(robot.y, 0, height - 1)),
+                theta=robot.theta,
+                v=robot.v,
+                omega=robot.omega,
+            )
+
+        status = status_prefix + ("_RECOVERY" if control_recovery else "")
+        if args.debug_timing:
+            print(f"  frame {frame_index}: guidance+MPC finished in {control_seconds:.2f}s", flush=True)
+        return robot, status, raw_driving_point, control_seconds
 
     print()
 
@@ -551,7 +506,7 @@ def simulate_video_flock_only(
                 source=frame,
                 persist=True,
                 tracker="botsort.yaml",
-                classes=[0, 1],
+                classes=[FLOCK_CLASS_ID, DOG_CLASS_ID],
                 conf=args.confidence,
                 iou=args.iou,
                 imgsz=args.image_size,
@@ -561,7 +516,7 @@ def simulate_video_flock_only(
         else:
             result = model.predict(
                 source=frame,
-                classes=[0, 1],
+                classes=[FLOCK_CLASS_ID, DOG_CLASS_ID],
                 conf=args.confidence,
                 iou=args.iou,
                 imgsz=args.image_size,
@@ -572,9 +527,9 @@ def simulate_video_flock_only(
         if args.debug_timing:
             print(f"  frame {frame_index}: detection finished in {detection_seconds:.2f}s", flush=True)
 
-        flock_candidates = extract_candidates(result, class_id=0)
+        flock_candidates = extract_candidates(result, class_id=FLOCK_CLASS_ID)
         selected_flock = select_tracked_candidate(flock_candidates, active_flock_track_id)
-        detected_dogs = extract_candidates(result, class_id=1)
+        detected_dogs = extract_candidates(result, class_id=DOG_CLASS_ID)
 
         status = "NO_FLOCK"
         optimizer_success = last_optimizer_success
@@ -584,9 +539,6 @@ def simulate_video_flock_only(
         raw_driving_point = None
 
         if selected_flock is not None:
-            control_start_time = time.perf_counter()
-            if args.debug_timing:
-                print(f"  frame {frame_index}: starting guidance+MPC", flush=True)
             active_flock_track_id = selected_flock["track_id"]
             positions, velocities, previous_center, previous_axes = build_ellipse_particles(
                 box=selected_flock["box"],
@@ -607,97 +559,21 @@ def simulate_video_flock_only(
                     offset_scale=args.initial_robot_offset_scale,
                     robot_start=args.robot_start,
                 )
-
-            raw_driving_point, _ = geometric_driving_point(
-                center=previous_center,
-                axes=previous_axes,
-                target=target,
-                frame_index=frame_index,
-                mode=args.guidance_mode,
-                driving_offset=args.driving_offset,
-                sweep_amplitude=args.sweep_amplitude,
-                sweep_period=args.sweep_period,
-                center_velocity=np.mean(velocities, axis=0) * dt,
-                lateral_drift_gain=args.lateral_drift_gain,
+            robot_state, status, raw_driving_point, control_seconds = advance_control(
+                robot=robot_state,
+                positions=positions,
+                velocities=velocities,
+                status_prefix=f"{args.guidance_mode.upper()}_MPC",
+                clamp_to_frame=True,
             )
-            smoothed_driving_point = smooth_point(
-                previous=smoothed_driving_point,
-                current=raw_driving_point,
-                smoothing=args.guidance_smoothing,
-                max_step=args.guidance_max_step,
-            )
-            if frame_index >= next_control_frame:
-                current_control, optimizer_success, optimizer_cost, control_recovery = solve_control(
-                    robot_state,
-                    positions,
-                    velocities,
-                    smoothed_driving_point,
-                )
-                last_optimizer_success = optimizer_success
-                last_optimizer_cost = optimizer_cost
-                last_control_recovery = control_recovery
-                next_control_frame = frame_index + control_interval_frames
-                control_seconds = time.perf_counter() - control_start_time
-            robot_state = RobotState.from_array(
-                controller.step_robot_state(robot_state.as_array(), current_control, dt=dt)
-            )
-            robot_state = RobotState(
-                x=float(np.clip(robot_state.x, 0, width - 1)),
-                y=float(np.clip(robot_state.y, 0, height - 1)),
-                theta=robot_state.theta,
-                v=robot_state.v,
-                omega=robot_state.omega,
-            )
-            status = f"{args.guidance_mode.upper()}_MPC"
-            if control_recovery:
-                status += "_RECOVERY"
-            if args.debug_timing:
-                print(f"  frame {frame_index}: guidance+MPC finished in {control_seconds:.2f}s", flush=True)
         elif robot_state is not None and last_positions is not None and last_velocities is not None:
-            control_start_time = time.perf_counter()
-            if args.debug_timing:
-                print(f"  frame {frame_index}: starting guidance+MPC from last flock", flush=True)
-            if previous_center is not None and previous_axes is not None:
-                raw_driving_point, _ = geometric_driving_point(
-                    center=previous_center,
-                    axes=previous_axes,
-                    target=target,
-                    frame_index=frame_index,
-                    mode=args.guidance_mode,
-                    driving_offset=args.driving_offset,
-                    sweep_amplitude=args.sweep_amplitude,
-                    sweep_period=args.sweep_period,
-                    center_velocity=np.mean(last_velocities, axis=0) * dt,
-                    lateral_drift_gain=args.lateral_drift_gain,
-                )
-            smoothed_driving_point = smooth_point(
-                previous=smoothed_driving_point,
-                current=raw_driving_point,
-                smoothing=args.guidance_smoothing,
-                max_step=args.guidance_max_step,
+            robot_state, status, raw_driving_point, control_seconds = advance_control(
+                robot=robot_state,
+                positions=last_positions,
+                velocities=last_velocities,
+                status_prefix=f"LAST_FLOCK_{args.guidance_mode.upper()}",
+                clamp_to_frame=False,
             )
-            if frame_index >= next_control_frame:
-                current_control, optimizer_success, optimizer_cost, control_recovery = solve_control(
-                    robot_state,
-                    last_positions,
-                    last_velocities,
-                    smoothed_driving_point,
-                )
-                last_optimizer_success = optimizer_success
-                last_optimizer_cost = optimizer_cost
-                last_control_recovery = control_recovery
-                next_control_frame = frame_index + control_interval_frames
-                control_seconds = time.perf_counter() - control_start_time
-            robot_state = RobotState.from_array(
-                controller.step_robot_state(robot_state.as_array(), current_control, dt=dt)
-            )
-            status = f"LAST_FLOCK_{args.guidance_mode.upper()}"
-            if control_recovery:
-                status += "_RECOVERY"
-            if args.debug_timing:
-                print(f"  frame {frame_index}: guidance+MPC finished in {control_seconds:.2f}s", flush=True)
-        else:
-            control_seconds = 0.0
 
         annotated = frame.copy()
         cv2.circle(annotated, (int(round(target[0])), int(round(target[1]))), int(args.target_radius), (0, 220, 0), 2)
