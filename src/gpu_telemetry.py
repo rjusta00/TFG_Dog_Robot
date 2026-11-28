@@ -26,6 +26,8 @@ class GpuTelemetryMonitor:
     """Sample NVIDIA GPU telemetry outside the control loop."""
 
     def __init__(self, device_index: int | None = 0, interval_seconds: float = 0.2) -> None:
+        if interval_seconds <= 0.0:
+            raise ValueError("interval_seconds must be positive")
         self.device_index = device_index
         self.interval_seconds = interval_seconds
         self._latest = {column: 0.0 for column in GPU_TELEMETRY_COLUMNS}
@@ -37,7 +39,7 @@ class GpuTelemetryMonitor:
         self._thread: threading.Thread | None = None
         self.available = False
 
-    def _poll(self) -> bool:
+    def _read_sample(self) -> list[float] | None:
         try:
             result = subprocess.run(
                 [
@@ -55,8 +57,14 @@ class GpuTelemetryMonitor:
             )
             values = [float(value.strip()) for value in result.stdout.strip().split(",")]
             if len(values) != 4:
-                return False
+                return None
         except (FileNotFoundError, subprocess.SubprocessError, ValueError):
+            return None
+        return values
+
+    def _poll(self) -> bool:
+        values = self._read_sample()
+        if values is None:
             return False
 
         now = time.perf_counter()
@@ -77,6 +85,9 @@ class GpuTelemetryMonitor:
     def start(self) -> None:
         if self.device_index is None:
             return
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
         self.available = self._poll()
         if not self.available:
             return
@@ -93,7 +104,15 @@ class GpuTelemetryMonitor:
 
     def stop(self) -> None:
         self._stop_event.set()
-        if self._thread is not None:
-            self._thread.join(timeout=self.interval_seconds + 2)
+        thread, self._thread = self._thread, None
+        if thread is not None:
+            thread.join(timeout=self.interval_seconds + 2)
         if self.available:
             self._poll()
+
+    def __enter__(self) -> "GpuTelemetryMonitor":
+        self.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.stop()
